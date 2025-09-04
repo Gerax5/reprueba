@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
 
 env:
-  AWS_REGION: us-east-1
-  INSTANCE_ID: i-0123456789abcdef0
+  AWS_REGION: us-west-2
+  INSTANCE_ID: i-093c27f03c828b83c
   FILE_TO_READ: /home/ec2-user/test.txt
 
 jobs:
