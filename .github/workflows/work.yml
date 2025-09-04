@@ -1,0 +1,88 @@
+name: ec2-read-text
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  INSTANCE_ID: i-0123456789abcdef0
+  FILE_TO_READ: /home/ec2-user/test.txt
+
+jobs:
+  read-file:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout (opcional)
+        uses: actions/checkout@v4
+
+      - name: Configure AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Start EC2 and wait for OK
+        run: |
+          set -e
+          aws ec2 start-instances --instance-ids "$INSTANCE_ID" >/dev/null
+          aws ec2 wait instance-status-ok --instance-ids "$INSTANCE_ID"
+          echo "Esperando a que SSM esté en línea..."
+          # Espera a que el agente SSM reporte Online
+          for i in {1..30}; do
+            STATUS=$(aws ssm describe-instance-information \
+              --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+              --query "InstanceInformationList[0].PingStatus" --output text 2>/dev/null || true)
+            if [ "$STATUS" = "Online" ]; then
+              echo "SSM Online."
+              break
+            fi
+            echo "Intento $i: SSM aún no Online. Reintentando en 10s..."
+            sleep 10
+          done
+
+      - name: Read file via SSM
+        id: readfile
+        run: |
+          set -e
+          # Comando que leerá el archivo y lo volcará al resultado de SSM
+          JSON=$(jq -n --arg f "$FILE_TO_READ" '["set -e","echo \"Leyendo: \($f)\"","if [ -f \"\($f)\" ]; then cat \"\($f)\"; else echo \"Archivo no encontrado\"; fi"]')
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Read text file via SSM" \
+            --parameters commands="$JSON" \
+            --query "Command.CommandId" --output text)
+          echo "CommandId=$CMD_ID"
+
+          # Espera a que termine la ejecución
+          aws ssm wait command-executed --command-id "$CMD_ID" --instance-id "$INSTANCE_ID"
+
+          # Recupera salida estándar y error
+          STDOUT=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query "StandardOutputContent" --output text || true)
+          STDERR=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" --query "StandardErrorContent" --output text || true)
+
+          echo "----- STDOUT BEGIN -----"
+          echo "$STDOUT"
+          echo "----- STDOUT END -----"
+          echo "----- STDERR BEGIN -----"
+          echo "$STDERR"
+          echo "----- STDERR END -----"
+
+          # Guarda a archivos para subir como artifact
+          printf "%s" "$STDOUT" > ssm_stdout.txt
+          printf "%s" "$STDERR" > ssm_stderr.txt
+
+      - name: Upload output as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ec2-read-file-output
+          path: |
+            ssm_stdout.txt
+            ssm_stderr.txt
+
+      - name: Stop EC2 (always)
+        if: always()
+        run: |
+          aws ec2 stop-instances --instance-ids "$INSTANCE_ID" >/dev/null || true
